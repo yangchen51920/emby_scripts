@@ -37,7 +37,7 @@ class EmbyClient:
             logger.error(f"Failed to fetch library ID for '{lib_name}': {e}")
             return None
 
-    def get_lib_items(self, parent_id: str, fields: str = "ProviderIds,SortName,Tags,TagItems,Genres,GenreItems,LockedFields") -> list:
+    def get_lib_items(self, parent_id: str, fields: str = "ProviderIds,SortName,ForcedSortName,Tags,TagItems,Genres,GenreItems,LockedFields") -> list:
         """
         递归获取 parent_id 目录下的所有非文件夹子项，并一次性拉取全量属性字段（零重复 GET 请求）
         """

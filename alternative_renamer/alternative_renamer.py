@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import unicodedata
 from opencc import OpenCC
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
@@ -38,6 +39,75 @@ def invalid_char_in_str(name: str) -> bool:
     if NON_TARGET_LANG_REGEX.search(name):
         return True
     return False
+
+
+def normalize_alias(name: str) -> str:
+    """
+    将别名规范化为去重指纹，抵消 Emby 生成 SortName 时的改写行为：
+    - 全角/半角统一 (NFKC)
+    - 转小写
+    - 去除数字前导零 (如 0000000002 -> 2)
+    - 忽略标点符号、特殊符号（如 ～ ~ - : , . & ' 等）和空白字符
+    """
+    if not name:
+        return ''
+    s = unicodedata.normalize('NFKC', name).lower()
+    s = re.sub(r'(?<!\d)0+(\d+)', r'\1', s)
+    fingerprint = ''.join(ch for ch in s if unicodedata.category(ch)[0] in ('L', 'N'))
+    return fingerprint if fingerprint else s.strip()
+
+
+def merge_alternative_names(old_sort_name: str, item_name: str, raw_alt_names: list, name_spliter: str = ' / '):
+    """
+    基于规范化指纹合并并去重别名，防止因特殊字符/Emby SortName 规范化导致的无限重复追加。
+    同时自动清洗已有 SortName 中的重复片段。
+    返回: (sort_name_all, changed)
+    """
+    raw_old_names = [
+        re.sub(r'\s+', ' ', n).strip()
+        for n in re.split(r'\s+/\s+|／', old_sort_name)
+        if n and n.strip()
+    ] if old_sort_name else []
+
+    if not raw_old_names and item_name:
+        raw_old_names = [re.sub(r'\s+', ' ', item_name).strip()]
+
+    existing_norm_set = set()
+    res = []
+    deduped = False
+
+    for old_n in raw_old_names:
+        norm_old = normalize_alias(old_n)
+        if norm_old and norm_old not in existing_norm_set:
+            res.append(old_n)
+            existing_norm_set.add(norm_old)
+        elif norm_old:
+            deduped = True
+
+    # 预清洗：若别名字符串内部带有 '/' 或 '／'，先打散为单别名独立比对
+    clean_alt_list = []
+    for raw_alt in raw_alt_names:
+        if raw_alt:
+            parts = [
+                re.sub(r'\s+', ' ', p).strip()
+                for p in re.split(r'[/／]', raw_alt)
+                if p and p.strip()
+            ]
+            clean_alt_list.extend(parts)
+
+    new_added = False
+    for clean_name in clean_alt_list:
+        if not clean_name or invalid_char_in_str(clean_name):
+            continue
+        norm_clean = normalize_alias(clean_name)
+        if norm_clean and norm_clean not in existing_norm_set:
+            res.append(clean_name)
+            existing_norm_set.add(norm_clean)
+            new_added = True
+
+    sort_name_all = name_spliter.join(res)
+    changed = (new_added or deduped) and sort_name_all != old_sort_name
+    return sort_name_all, changed
 
 def run_renamer(sys_config: Config = None):
     cfg = sys_config or Config()
@@ -89,34 +159,11 @@ def run_renamer(sys_config: Config = None):
                 if not emby_item:
                     continue
 
-                name_spliter = ' / '
                 series_name = emby_item.get('Name', item_name)
+                old_sort_name = emby_item.get('ForcedSortName') or emby_item.get('SortName', '')
 
-                old_sort_name = emby_item.get('SortName', '')
-                old_names = [n.strip() for n in old_sort_name.split(name_spliter) if n and n.strip()] if old_sort_name else []
-
-                if not old_names and series_name:
-                    old_names = [series_name.strip()]
-
-                existing_set = set(old_names)
-                res = list(old_names)
-                new_added = False
-
-                # 预清洗：若别名字符串内部带有 '/'，先打散为单别名独立比对
-                clean_alt_list = []
-                for raw_alt in tmdb_alt_name:
-                    if raw_alt:
-                        parts = [p.strip() for p in raw_alt.replace('/', ' / ').split('/') if p and p.strip()]
-                        clean_alt_list.extend(parts)
-
-                for clean_name in clean_alt_list:
-                    if clean_name and clean_name not in existing_set and not invalid_char_in_str(clean_name):
-                        res.append(clean_name)
-                        existing_set.add(clean_name)
-                        new_added = True
-
-                sort_name_all = name_spliter.join(res)
-                if not new_added or sort_name_all == old_sort_name:
+                sort_name_all, changed = merge_alternative_names(old_sort_name, series_name, tmdb_alt_name)
+                if not changed:
                     if not cfg.IS_DOCKER:
                         log.info(f'⏭️  [别名跳过] 《{series_name}》{from_cache} - 别名未变化')
                     continue

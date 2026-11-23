@@ -7,7 +7,7 @@ from common.logger import setup_logger
 from common.emby_client import EmbyClient
 from common.tmdb_client import fetch_tmdb_detail, get_or_default
 from common.status_tracker import status_tracker
-from alternative_renamer.alternative_renamer import invalid_char_in_str
+from alternative_renamer.alternative_renamer import invalid_char_in_str, merge_alternative_names
 from country_scraper.country_scraper import country_dict, language_dict, DEFAULT_COUNTRY, DEFAULT_LANGUAGE
 from genre_mapper.genre_mapper import genre_mapping, genre_remove
 from season_renamer.season_renamer import rename_seasons
@@ -72,6 +72,7 @@ def run_pipeline(cfg: Config):
                 from_cache = ' ⚡(Cache)' if is_cache else ''
 
                 # --- 模块 A: AlternativeRenamer (别名刮削) ---
+                pending_cn_alt_names = None
                 if cfg.ENABLE_ALTERNATIVE_RENAMER and tmdb_data:
                     titles = tmdb_data.get("alternative_titles", {})
                     raw_alt_names = titles.get("titles" if is_movie else "results", []) or []
@@ -81,33 +82,10 @@ def run_pipeline(cfg: Config):
                         cn_alt_names.extend(tmdb_data['hant_trans'])
 
                     if cn_alt_names:
-                        name_spliter = ' / '
-                        old_sort_name = emby_item.get('SortName', '')
-                        old_names = [n.strip() for n in old_sort_name.split(name_spliter) if n and n.strip()] if old_sort_name else []
-
-                        if not old_names and item_name:
-                            old_names = [item_name.strip()]
-
-                        existing_set = set(old_names)
-                        res = list(old_names)
-                        new_added = False
-
-                        # 预清洗：若 TMDB 别名字符串内部带有 '/'，先打散为独立单别名进行去重比对
-                        clean_alt_list = []
-                        for raw_alt in cn_alt_names:
-                            if raw_alt:
-                                parts = [p.strip() for p in raw_alt.replace('/', ' / ').split('/') if p and p.strip()]
-                                clean_alt_list.extend(parts)
-
-                        for clean_name in clean_alt_list:
-                            if clean_name and clean_name not in existing_set and not invalid_char_in_str(clean_name):
-                                res.append(clean_name)
-                                existing_set.add(clean_name)
-                                new_added = True
-
-                        sort_name_all = name_spliter.join(res)
-                        if new_added and sort_name_all != old_sort_name:
-                            log.info(f"🏷️  [别名更新] 《{item_name}》{from_cache} ➔ 新增别名后: [{sort_name_all}]")
+                        old_sort_name = emby_item.get('ForcedSortName') or emby_item.get('SortName', '')
+                        sort_name_all, changed = merge_alternative_names(old_sort_name, item_name, cn_alt_names)
+                        if changed:
+                            pending_cn_alt_names = cn_alt_names
                             modifications['SortName'] = sort_name_all
                             modifications['ForcedSortName'] = sort_name_all
                             modifications['LockSortName'] = True
@@ -196,9 +174,31 @@ def run_pipeline(cfg: Config):
 
                 # 判定本条目是否有变更更新
                 if item_modified:
-                    # 关键安全修复：在写回 POST 之前，先拉取包含所有字段（Overview/年份/海报等）的全量真实 Item
+                    # 关键安全修复：在写回 POST 之前，先拉取包含所有字段（Overview/年份/海报/ForcedSortName等）的全量真实 Item
                     full_item = client.get_item(item_id)
                     if full_item:
+                        if 'SortName' in modifications and pending_cn_alt_names is not None:
+                            real_old_sort = full_item.get('ForcedSortName') or full_item.get('SortName', '')
+                            real_sort_all, real_changed = merge_alternative_names(real_old_sort, item_name, pending_cn_alt_names)
+                            if real_changed:
+                                modifications['SortName'] = real_sort_all
+                                modifications['ForcedSortName'] = real_sort_all
+                                log.info(f"🏷️  [别名更新] 《{item_name}》{from_cache} ➔ 新增别名后: [{real_sort_all}]")
+                            else:
+                                modifications.pop('SortName', None)
+                                modifications.pop('ForcedSortName', None)
+                                modifications.pop('LockSortName', None)
+
+                        has_real_mod = any(k in modifications for k in ('SortName', 'Tags', 'Genres'))
+                        if not has_real_mod:
+                            if season_updated > 0:
+                                lib_updated += 1
+                                status_tracker.update_stats(updated_delta=1)
+                            else:
+                                lib_skipped += 1
+                                status_tracker.update_stats(skipped_delta=1)
+                            continue
+
                         if 'SortName' in modifications:
                             full_item['SortName'] = modifications['SortName']
                             full_item['ForcedSortName'] = modifications['ForcedSortName']
@@ -218,6 +218,8 @@ def run_pipeline(cfg: Config):
 
                         target_to_update = full_item
                     else:
+                        if 'SortName' in modifications:
+                            log.info(f"🏷️  [别名更新] 《{item_name}》{from_cache} ➔ 新增别名后: [{modifications['SortName']}]")
                         target_to_update = emby_item
 
                     if client.update_item(item_id, target_to_update):
